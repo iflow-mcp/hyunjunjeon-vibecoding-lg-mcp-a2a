@@ -5,16 +5,15 @@ from typing import List, Dict, Any, Optional
 from datetime import datetime
 import asyncio
 import httpx
+import sys
 
-from fastmcp import FastMCP
+from mcp.server import Server
+from mcp.types import Tool, TextContent
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 # 환경 변수 로드
 load_dotenv()
-
-# MCP 서버 인스턴스 생성
-mcp = FastMCP(name="All-Search MCP Server")
 
 # 설정
 LANGCONNECT_API_URL = os.getenv("LANGCONNECT_API_URL", "http://localhost:8080")
@@ -63,16 +62,16 @@ async def _search_vector_impl(
                     "metadata_filter": {}
                 }
             )
-            
+
             if response.status_code != 200:
                 return [{
                     "error": f"LangConnect API error: {response.status_code}",
                     "message": response.text
                 }]
-            
+
             data = response.json()
             results = []
-            
+
             # 결과 포맷팅
             for item in data.get("results", []):
                 result = SearchResult(
@@ -87,9 +86,9 @@ async def _search_vector_impl(
                     }
                 )
                 results.append(result.dict())
-            
+
             return results
-            
+
     except httpx.ConnectError:
         return [{
             "error": "LangConnect 서버에 연결할 수 없습니다",
@@ -100,26 +99,6 @@ async def _search_vector_impl(
             "error": "벡터 검색 중 오류 발생",
             "message": str(e)
         }]
-
-
-@mcp.tool()
-async def search_vector(
-    query: str,
-    collection: str = "default",
-    top_k: int = 5
-) -> List[Dict[str, Any]]:
-    """
-    LangConnect를 통한 벡터 데이터베이스 검색
-    
-    Args:
-        query: 검색 쿼리
-        collection: 검색할 컬렉션 이름
-        top_k: 반환할 최대 결과 수
-    
-    Returns:
-        검색 결과 목록
-    """
-    return await _search_vector_impl(query, collection, top_k)
 
 
 async def _search_web_impl(
@@ -133,7 +112,7 @@ async def _search_web_impl(
             "error": "Tavily API 키가 설정되지 않았습니다",
             "message": "환경 변수 TAVILY_API_KEY를 설정하세요"
         }]
-    
+
     try:
         async with httpx.AsyncClient() as client:
             # Tavily API 호출
@@ -148,16 +127,16 @@ async def _search_web_impl(
                     "include_raw_content": False
                 }
             )
-            
+
             if response.status_code != 200:
                 return [{
                     "error": f"Tavily API error: {response.status_code}",
                     "message": response.text
                 }]
-            
+
             data = response.json()
             results = []
-            
+
             # 결과 포맷팅
             for item in data.get("results", []):
                 result = SearchResult(
@@ -172,7 +151,7 @@ async def _search_web_impl(
                     }
                 )
                 results.append(result.dict())
-            
+
             # Tavily의 AI 생성 답변도 포함
             if data.get("answer"):
                 results.insert(0, {
@@ -182,9 +161,9 @@ async def _search_web_impl(
                     "score": 1.0,
                     "metadata": {"type": "ai_answer"}
                 })
-            
+
             return results
-            
+
     except httpx.ConnectError:
         return [{
             "error": "Tavily API에 연결할 수 없습니다",
@@ -197,125 +176,165 @@ async def _search_web_impl(
         }]
 
 
-@mcp.tool()
-async def search_web(
-    query: str,
-    max_results: int = 5,
-    search_depth: str = "basic"
-) -> List[Dict[str, Any]]:
-    """
-    Tavily API를 통한 웹 검색
-    
-    Args:
-        query: 검색 쿼리
-        max_results: 최대 결과 수
-        search_depth: 검색 깊이 (basic/advanced)
-    
-    Returns:
-        검색 결과 목록
-    """
-    return await _search_web_impl(query, max_results, search_depth)
+# MCP 서버 인스턴스 생성
+mcp = Server("all-search-mcp")
 
 
-@mcp.tool()
-async def search_all(
-    query: str,
-    collection: str = "default",
-    max_results: int = 10
-) -> Dict[str, Any]:
-    """
-    벡터 검색과 웹 검색을 동시에 수행하는 통합 검색
-    
-    Args:
-        query: 검색 쿼리
-        collection: 벡터 검색에 사용할 컬렉션
-        max_results: 각 검색 유형별 최대 결과 수
-    
-    Returns:
-        {"vector": [...], "web": [...]} 형태의 통합 검색 결과
-    """
-    # 병렬로 두 검색 실행 (내부 구현 함수들을 직접 호출)
-    vector_task = _search_vector_impl(query, collection, max_results)
-    web_task = _search_web_impl(query, max_results)
-    
-    vector_results, web_results = await asyncio.gather(
-        vector_task, web_task, return_exceptions=True
-    )
-    
-    # 에러 처리
-    if isinstance(vector_results, Exception):
-        vector_results = [{
-            "error": "벡터 검색 실패",
-            "message": str(vector_results)
-        }]
-    
-    if isinstance(web_results, Exception):
-        web_results = [{
-            "error": "웹 검색 실패",
-            "message": str(web_results)
-        }]
-    
-    return {
-        "vector": vector_results,
-        "web": web_results,
-        "query": query,
-        "timestamp": datetime.now().isoformat()
-    }
-
-
-@mcp.resource("search://status")
-async def get_search_status() -> str:
-    """검색 서버 상태 확인"""
-    status = {
-        "server": "All-Search MCP Server",
-        "version": "1.0.0",
-        "services": {
-            "langconnect": {
-                "url": LANGCONNECT_API_URL,
-                "status": "unknown"
-            },
-            "tavily": {
-                "configured": bool(TAVILY_API_KEY),
-                "status": "configured" if TAVILY_API_KEY else "not configured"
+@mcp.list_tools()
+async def list_tools() -> List[Tool]:
+    """사용 가능한 도구 목록 반환"""
+    return [
+        Tool(
+            name="search_vector",
+            description="LangConnect를 통한 벡터 데이터베이스 검색",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "검색 쿼리"
+                    },
+                    "collection": {
+                        "type": "string",
+                        "description": "검색할 컬렉션 이름",
+                        "default": "default"
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "반환할 최대 결과 수",
+                        "default": 5
+                    }
+                },
+                "required": ["query"]
             }
-        },
-        "timestamp": datetime.now().isoformat()
-    }
+        ),
+        Tool(
+            name="search_web",
+            description="Tavily API를 통한 웹 검색",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "검색 쿼리"
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "최대 결과 수",
+                        "default": 5
+                    },
+                    "search_depth": {
+                        "type": "string",
+                        "description": "검색 깊이 (basic/advanced)",
+                        "default": "basic"
+                    }
+                },
+                "required": ["query"]
+            }
+        ),
+        Tool(
+            name="search_all",
+            description="벡터 검색과 웹 검색을 동시에 수행하는 통합 검색",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "검색 쿼리"
+                    },
+                    "collection": {
+                        "type": "string",
+                        "description": "벡터 검색에 사용할 컬렉션",
+                        "default": "default"
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "각 검색 유형별 최대 결과 수",
+                        "default": 10
+                    }
+                },
+                "required": ["query"]
+            }
+        )
+    ]
+
+
+@mcp.call_tool()
+async def call_tool(name: str, arguments: dict) -> List[TextContent]:
+    """도구 호출 처리"""
+    if name == "search_vector":
+        query = arguments.get("query", "")
+        collection = arguments.get("collection", "default")
+        top_k = arguments.get("top_k", 5)
+        results = await _search_vector_impl(query, collection, top_k)
+        return [TextContent(type="text", text=json.dumps(results, ensure_ascii=False, indent=2))]
     
-    # LangConnect 연결 테스트
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.get(f"{LANGCONNECT_API_URL}/health")
-            if response.status_code == 200:
-                status["services"]["langconnect"]["status"] = "healthy"
-            else:
-                status["services"]["langconnect"]["status"] = "unhealthy"
-    except:
-        status["services"]["langconnect"]["status"] = "unreachable"
+    elif name == "search_web":
+        query = arguments.get("query", "")
+        max_results = arguments.get("max_results", 5)
+        search_depth = arguments.get("search_depth", "basic")
+        results = await _search_web_impl(query, max_results, search_depth)
+        return [TextContent(type="text", text=json.dumps(results, ensure_ascii=False, indent=2))]
     
-    return json.dumps(status, indent=2, ensure_ascii=False)
+    elif name == "search_all":
+        query = arguments.get("query", "")
+        collection = arguments.get("collection", "default")
+        max_results = arguments.get("max_results", 10)
+        
+        # 병렬로 두 검색 실행
+        vector_task = _search_vector_impl(query, collection, max_results)
+        web_task = _search_web_impl(query, max_results)
+        
+        vector_results, web_results = await asyncio.gather(
+            vector_task, web_task, return_exceptions=True
+        )
+        
+        # 에러 처리
+        if isinstance(vector_results, Exception):
+            vector_results = [{
+                "error": "벡터 검색 실패",
+                "message": str(vector_results)
+            }]
+        
+        if isinstance(web_results, Exception):
+            web_results = [{
+                "error": "웹 검색 실패",
+                "message": str(web_results)
+            }]
+        
+        result = {
+            "vector": vector_results,
+            "web": web_results,
+            "query": query,
+            "timestamp": datetime.now().isoformat()
+        }
+        return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False, indent=2))]
+    
+    else:
+        return [TextContent(type="text", text=f"Unknown tool: {name}")]
 
 
-@mcp.prompt()
-async def search_prompt(topic: str) -> str:
-    """주제에 대한 검색 프롬프트 생성"""
-    return f"""다음 주제에 대해 종합적인 검색을 수행하세요: {topic}
+def main():
+    """MCP服务器主入口函数"""
+    # 서버 실행
+    print("All-Search MCP Server 시작...", file=sys.stderr)
+    print(f"LangConnect URL: {LANGCONNECT_API_URL}", file=sys.stderr)
+    print(f"Tavily API: {'구성됨' if TAVILY_API_KEY else '구성 안됨'}", file=sys.stderr)
 
-1. 먼저 벡터 데이터베이스에서 관련 문서를 검색하세요
-2. 웹에서 최신 정보를 검색하세요
-3. 두 검색 결과를 종합하여 분석하세요
-
-검색 도구:
-- search_vector: 내부 문서 검색
-- search_web: 웹 검색
-- search_all: 통합 검색"""
+    # stdio transport 사용
+    from mcp.server.stdio import stdio_server
+    import asyncio
+    
+    async def run():
+        async with stdio_server() as (read_stream, write_stream):
+            await mcp.run(
+                read_stream,
+                write_stream,
+                mcp.create_initialization_options()
+            )
+    
+    asyncio.run(run())
 
 
 if __name__ == "__main__":
-    # 서버 실행
-    print("All-Search MCP Server 시작...")
-    print(f"LangConnect URL: {LANGCONNECT_API_URL}")
-    print(f"Tavily API: {'구성됨' if TAVILY_API_KEY else '구성 안됨'}")
-    
-    # 서버 실행 (기본적으로 stdio transport 사용)
-    mcp.run()
+    main()
